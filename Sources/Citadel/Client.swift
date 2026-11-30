@@ -148,6 +148,18 @@ public final class SSHClient {
         self.onDisconnect = onDisconnect
     }
 
+    /// Initializes one agent-forwarding channel: add handlers that speak the SSH agent protocol
+    /// over the channel's `SSHChannelData`. A failed future refuses the channel.
+    public typealias AgentChannelHandler = @Sendable (Channel) -> EventLoopFuture<Void>
+
+    /// Sets how this client answers the agent-forwarding channels the server opens after
+    /// `withPTY(_:environment:requestAgentForwarding:perform:)` asked for forwarding. Each program
+    /// that connects to the forwarded `SSH_AUTH_SOCK` gets its own channel. nil (the default)
+    /// refuses them.
+    public func setAgentChannelHandler(_ handler: AgentChannelHandler?) {
+        session.inboundChannelHandler.agentChannelHandler.withLockedValue { $0 = handler }
+    }
+
     /// Connects to an SSH server.
     /// - settings: The settings to use for the connection.
     /// - Returns: An SSH client.

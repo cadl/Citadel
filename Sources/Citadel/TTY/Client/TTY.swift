@@ -268,7 +268,8 @@ extension SSHClient {
 
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
-        mode: CommandMode
+        mode: CommandMode,
+        requestAgentForwarding: Bool = false
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
         let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
 
@@ -322,6 +323,16 @@ extension SSHClient {
             try await channel.triggerUserOutboundEvent(env)
         }
 
+        if requestAgentForwarding {
+            // No reply: `ExecCommandHandler` treats any channel failure as the end of the stream,
+            // so a server that refuses forwarding would otherwise end the session. The server
+            // handles requests in order, so the shell started below already sees SSH_AUTH_SOCK
+            // when forwarding was granted.
+            try await channel.triggerUserOutboundEvent(
+                SSHChannelRequestEvent.AgentForwardingRequest(wantReply: false)
+            )
+        }
+
         switch mode {
         case .pty(let request):
             try await channel.triggerUserOutboundEvent(request)
@@ -344,17 +355,22 @@ extension SSHClient {
     /// - Parameters:
     ///   - request: PTY configuration parameters
     ///   - environment: Array of environment variables to set for the PTY session. This requires `PermitUserEnvironment` to be enabled in your OpenSSH server's configuration.
+    ///   - requestAgentForwarding: Ask the server to forward an SSH agent to this session
+    ///     ("auth-agent-req@openssh.com", without a reply). Set `SSHClient.setAgentChannelHandler(_:)`
+    ///     to answer the agent channels the server then opens.
     ///   - perform: Closure that receives TTY input/output streams and performs terminal operations
     /// - Throws: Any errors that occur during PTY setup or operation
     @available(macOS 15.0, *)
     public func withPTY(
         _ request: SSHChannelRequestEvent.PseudoTerminalRequest,
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
+        requestAgentForwarding: Bool = false,
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
-            mode: .pty(request)
+            mode: .pty(request),
+            requestAgentForwarding: requestAgentForwarding
         )
 
         func close() async throws {

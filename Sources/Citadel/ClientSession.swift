@@ -8,6 +8,8 @@ final class SSHClientInboundChannelHandler: Sendable {
     let forwardedTCPIPHosts = NIOLockedValueBox(
         [SSHRemotePortForward: TCPIPForwardHandler]()
     )
+    /// Initializes the server's agent-forwarding channels. nil refuses them.
+    let agentChannelHandler = NIOLockedValueBox<SSHClient.AgentChannelHandler?>(nil)
 
     init() {}
 
@@ -58,6 +60,11 @@ final class SSHClientInboundChannelHandler: Sendable {
 
                 return host(channel, forwardedTCPIP)
             }
+        case .agentForwarding:
+            guard let handler = agentChannelHandler.withLockedValue({ $0 }) else {
+                return channel.eventLoop.makeFailedFuture(CitadelError.unsupported)
+            }
+            return handler(channel)
         }
     }
 }
