@@ -109,13 +109,26 @@ final class ExecCommandHandler: ChannelDuplexHandler, Sendable {
 
     let logger: Logger
     let onOutput: @Sendable (Channel, Output) -> Void
+    /// Set when the channel's first request is an agent-forwarding request that wants a reply.
+    /// Replies arrive in request order, so the first success or failure answers it: it goes
+    /// here (true = granted) instead of to `onOutput`, and a refusal doesn't end the stream.
+    private let pendingAgentReply: NIOLockedValueBox<(@Sendable (Bool) -> Void)?>
 
     init(
         logger: Logger,
+        agentForwardingReply: (@Sendable (Bool) -> Void)? = nil,
         onOutput: @escaping @Sendable (Channel, Output) -> Void
     ) {
         self.logger = logger
         self.onOutput = onOutput
+        self.pendingAgentReply = NIOLockedValueBox(agentForwardingReply)
+    }
+
+    private func takeAgentReply() -> (@Sendable (Bool) -> Void)? {
+        pendingAgentReply.withLockedValue { reply in
+            defer { reply = nil }
+            return reply
+        }
     }
     
     func handlerAdded(context: ChannelHandlerContext) {
@@ -128,9 +141,17 @@ final class ExecCommandHandler: ChannelDuplexHandler, Sendable {
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case is NIOSSH.ChannelSuccessEvent:
-            onOutput(context.channel, .channelSuccess)
+            if let agentReply = takeAgentReply() {
+                agentReply(true)
+            } else {
+                onOutput(context.channel, .channelSuccess)
+            }
         case is NIOSSH.ChannelFailureEvent:
-            onOutput(context.channel, .eof(CitadelError.channelFailure))
+            if let agentReply = takeAgentReply() {
+                agentReply(false)
+            } else {
+                onOutput(context.channel, .eof(CitadelError.channelFailure))
+            }
         case let status as SSHChannelRequestEvent.ExitStatus:
             onOutput(context.channel, .exit(status.exitStatus))
         default:
@@ -140,6 +161,8 @@ final class ExecCommandHandler: ChannelDuplexHandler, Sendable {
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
+        // A channel that ends before the agent reply arrives counts as not granted.
+        takeAgentReply()?(false)
         onOutput(context.channel, .eof(nil))
     }
 
@@ -269,14 +292,16 @@ extension SSHClient {
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         mode: CommandMode,
-        requestAgentForwarding: Bool = false
+        requestAgentForwarding: Bool = false,
+        agentForwardingReply: (@Sendable (Bool) -> Void)? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
         let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
 
         let hasReceivedChannelSuccess = NIOLockedValueBox<Bool>(false)
         let exitCode = NIOLockedValueBox<Int?>(nil)
 
-        let handler = ExecCommandHandler(logger: logger) { channel, output in
+        let agentReply = requestAgentForwarding ? agentForwardingReply : nil
+        let handler = ExecCommandHandler(logger: logger, agentForwardingReply: agentReply) { channel, output in
             switch output {
             case .stdout(let stdout):
                 streamContinuation.yield(.stdout(stdout))
@@ -319,18 +344,18 @@ extension SSHClient {
             return createChannel.futureResult
         }.get()
 
-        for env in environment {
-            try await channel.triggerUserOutboundEvent(env)
+        if requestAgentForwarding {
+            // Sent first, so that when it wants a reply that reply is the channel's first
+            // success or failure (`ExecCommandHandler` routes it to `agentForwardingReply`).
+            // Without a reply callback nothing waits for it: the server handles requests in
+            // order, so the shell started below already sees SSH_AUTH_SOCK when it was granted.
+            try await channel.triggerUserOutboundEvent(
+                SSHChannelRequestEvent.AgentForwardingRequest(wantReply: agentReply != nil)
+            )
         }
 
-        if requestAgentForwarding {
-            // No reply: `ExecCommandHandler` treats any channel failure as the end of the stream,
-            // so a server that refuses forwarding would otherwise end the session. The server
-            // handles requests in order, so the shell started below already sees SSH_AUTH_SOCK
-            // when forwarding was granted.
-            try await channel.triggerUserOutboundEvent(
-                SSHChannelRequestEvent.AgentForwardingRequest(wantReply: false)
-            )
+        for env in environment {
+            try await channel.triggerUserOutboundEvent(env)
         }
 
         switch mode {
@@ -356,8 +381,11 @@ extension SSHClient {
     ///   - request: PTY configuration parameters
     ///   - environment: Array of environment variables to set for the PTY session. This requires `PermitUserEnvironment` to be enabled in your OpenSSH server's configuration.
     ///   - requestAgentForwarding: Ask the server to forward an SSH agent to this session
-    ///     ("auth-agent-req@openssh.com", without a reply). Set `SSHClient.setAgentChannelHandler(_:)`
-    ///     to answer the agent channels the server then opens.
+    ///     ("auth-agent-req@openssh.com"). Set `SSHClient.setAgentChannelHandler(_:)` to answer the
+    ///     agent channels the server then opens.
+    ///   - onAgentForwardingReply: When set, the request asks for a reply and this receives it
+    ///     (true = granted; false = refused, or the channel ended first). A refusal doesn't end the
+    ///     session. Without it the request is sent without a reply.
     ///   - perform: Closure that receives TTY input/output streams and performs terminal operations
     /// - Throws: Any errors that occur during PTY setup or operation
     @available(macOS 15.0, *)
@@ -365,12 +393,14 @@ extension SSHClient {
         _ request: SSHChannelRequestEvent.PseudoTerminalRequest,
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         requestAgentForwarding: Bool = false,
+        onAgentForwardingReply: (@Sendable (Bool) -> Void)? = nil,
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
             mode: .pty(request),
-            requestAgentForwarding: requestAgentForwarding
+            requestAgentForwarding: requestAgentForwarding,
+            agentForwardingReply: onAgentForwardingReply
         )
 
         func close() async throws {
