@@ -97,6 +97,11 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         self.promise.fail(error)
+        // This handler ends the connection's pipeline, so nothing else handles the error. An
+        // error from NIOSSH is fatal (a failed key exchange, a corrupt packet): close the
+        // connection, which ends its channels and their pending commands with an error,
+        // instead of leaving it open but unusable.
+        context.close(promise: nil)
     }
     
     deinit {
