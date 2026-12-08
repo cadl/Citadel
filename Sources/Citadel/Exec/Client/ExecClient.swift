@@ -46,6 +46,12 @@ final class TTYHandler: ChannelDuplexHandler {
         }
     }
 
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        // The channel failed under the command (its connection closed, for one): the output so
+        // far is incomplete, so the command fails, instead of `handlerRemoved` returning it.
+        done.fail(error)
+    }
+
     func handlerRemoved(context: ChannelHandlerContext) {
         if errorBuffer.readableBytes > 0 {
             done.fail(TTYSTDError(message: errorBuffer))
